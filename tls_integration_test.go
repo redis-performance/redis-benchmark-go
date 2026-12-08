@@ -476,6 +476,16 @@ func startTLSCluster(t *testing.T, f tlsFixture) []string {
 	for i, port := range ports {
 		fmt.Fprintf(&script, "redis-server --protected-mode no --port 0 --tls-port %s --save '' --appendonly no --tls-cert-file /tls/server.pem --tls-key-file /tls/server.key --tls-ca-cert-file /tls/ca.pem --tls-auth-clients yes --tls-protocols TLSv1.3 --tls-ciphersuites TLS_AES_128_GCM_SHA256 --tls-cluster yes --cluster-enabled yes --cluster-config-file /tmp/nodes-%s.conf --cluster-announce-ip 127.0.0.1 --cluster-port %d --daemonize yes --logfile /tmp/redis-%s.log\n", port, port, 9000+i, port)
 	}
+	// Redis daemonization returns before every TLS listener is ready.
+	fmt.Fprintf(&script, `for port in %s; do
+    attempts=0
+    until [ "$(redis-cli --tls --cacert /tls/ca.pem --cert /tls/client.pem --key /tls/client.key -p "$port" PING 2>/dev/null)" = PONG ]; do
+        attempts=$((attempts+1))
+        if [ "$attempts" -ge 100 ]; then cat /tmp/redis-*.log; exit 1; fi
+        sleep 0.1
+    done
+done
+`, strings.Join(ports, " "))
 	fmt.Fprintf(&script, "redis-cli --tls --cacert /tls/ca.pem --cert /tls/client.pem --key /tls/client.key --cluster create %s --cluster-yes\ntouch /tmp/cluster-ready\nexec tail -f /dev/null\n", strings.Join(addresses, " "))
 	args = append(args, image, "sh", "-c", script.String())
 	for _, ln := range listeners {
@@ -607,6 +617,26 @@ func startTLSRedisProxy(t *testing.T, f tlsFixture, group string) string {
 	id := dockerCommand(t, "run", "--rm", "-d", "-p", "127.0.0.1::6379", image, "redis-server", "--protected-mode", "no", "--save", "", "--appendonly", "no")
 	t.Cleanup(func() { exec.Command("docker", "rm", "-f", id).Run() })
 	backend := dockerCommand(t, "port", id, "6379/tcp")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		client, err := (radix.Dialer{}).Dial(ctx, "tcp", backend)
+		if err == nil {
+			var reply string
+			err = client.Do(ctx, radix.Cmd(&reply, "PING"))
+			client.Close()
+			if err == nil && reply == "PONG" {
+				cancel()
+				break
+			}
+		}
+		cancel()
+		if time.Now().After(deadline) {
+			t.Fatalf("plaintext Redis proxy backend %s did not become ready: %v", backend, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
 	cert, err := tls.LoadX509KeyPair(filepath.Join(f.dir, "server.pem"), filepath.Join(f.dir, "server.key"))
 	if err != nil {
 		t.Fatal(err)
