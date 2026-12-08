@@ -315,6 +315,10 @@ recorder.
 | `--tls-ciphers TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` | Select TLS 1.2 ciphers, as before. Unknown cipher names now fail instead of silently using defaults. |
 | `--tls-percentiles 50,95,99,99.9` | Choose handshake latency percentiles, in microseconds. Insufficient samples produce `N/A` in text and `null` in JSON. |
 
+For TLS 1.2, `--tls-ciphers` accepts suites in Go's secure cipher-suite list.
+Explicit legacy suites classified as insecure by the toolchain now return an
+error during configuration. Omitting the flag retains Go's defaults.
+
 TLS settings require `--tls`. Ordinary TLS without explicit groups or versions
 retains Go's default negotiation. `--insecure` remains available for compatibility;
 comparisons that claim certificate verification must omit it. Hostnames are retained

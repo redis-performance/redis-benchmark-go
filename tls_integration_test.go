@@ -678,3 +678,17 @@ func benchmarkCommand(ctx context.Context, args ...string) *exec.Cmd {
 	cmd.Env = append(os.Environ(), "GOCOVERDIR=.coverdata")
 	return cmd
 }
+
+func TestTLS12CipherPolicy(t *testing.T) {
+	for _, name := range []string{"TLS_RSA_WITH_RC4_128_SHA", "TLS_AES_128_GCM_SHA256", "unknown"} {
+		if _, err := parseCiphers(name); err == nil {
+			t.Errorf("accepted %q for TLS 1.2", name)
+		}
+	}
+	for _, name := range []string{"TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"} {
+		ids, err := parseCiphers(name)
+		if err != nil || len(ids) != 1 || ids[0] != tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 {
+			t.Fatalf("%s: %v %v", name, ids, err)
+		}
+	}
+}
