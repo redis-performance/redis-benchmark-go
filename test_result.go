@@ -13,7 +13,7 @@ const resultFormatVersion = "0.0.1"
 type TestResult struct {
 
 	// Test Configs
-	resultFormatVersion string `json:"ResultFormatVersion"`
+	ResultFormatVersion string `json:"ResultFormatVersion"`
 	Metadata            string `json:"Metadata"`
 	Clients             uint   `json:"Clients"`
 	MaxRps              uint64 `json:"MaxRps"`
@@ -27,6 +27,14 @@ type TestResult struct {
 	// Benchmark Totals
 	Totals map[string]float64 `json:"Totals"`
 
+	TLS         interface{}            `json:"TLS,omitempty"`
+	Workload    map[string]interface{} `json:"Workload,omitempty"`
+	Environment map[string]interface{} `json:"Environment,omitempty"`
+	Error       string                 `json:"Error,omitempty"`
+
+	RedisErrors            uint64 `json:"RedisErrors,omitempty"`
+	CommandTransportErrors uint64 `json:"CommandTransportErrors,omitempty"`
+
 	// Overall Rates
 	OverallCommandRate         []float64 `json:"OverallCommandRate"`
 	OverallCSCHitRate          []float64 `json:"OverallCSCHitRate"`
@@ -37,7 +45,7 @@ type TestResult struct {
 }
 
 func NewTestResult(metadata string, clients uint, maxRps uint64) *TestResult {
-	return &TestResult{resultFormatVersion: resultFormatVersion, Metadata: metadata, Clients: clients, MaxRps: maxRps}
+	return &TestResult{ResultFormatVersion: resultFormatVersion, Metadata: metadata, Clients: clients, MaxRps: maxRps}
 }
 
 func (r *TestResult) SetUsedRandomSeed(seed int64) *TestResult {
@@ -52,17 +60,21 @@ func (r *TestResult) FillDurationInfo(startTime time.Time, endTime time.Time, du
 }
 
 func saveJsonResult(testResult *TestResult, jsonOutputFile string) {
-	if jsonOutputFile != "" {
-		file, err := json.MarshalIndent(testResult, "", " ")
-		if err != nil {
-			log.Fatal(err)
-		}
-		log.Printf("Saving JSON results file to %s\n", jsonOutputFile)
-		err = ioutil.WriteFile(jsonOutputFile, file, 0644)
-		if err != nil {
-			log.Fatal(err)
-		}
+	if err := writeJSONResult(testResult, jsonOutputFile); err != nil {
+		fatalf("%v", err)
 	}
+}
+
+func writeJSONResult(testResult *TestResult, jsonOutputFile string) error {
+	if jsonOutputFile == "" {
+		return nil
+	}
+	file, err := json.MarshalIndent(testResult, "", " ")
+	if err != nil {
+		return err
+	}
+	log.Printf("Saving JSON results file to %s\n", jsonOutputFile)
+	return ioutil.WriteFile(jsonOutputFile, file, 0644)
 }
 
 func calculateRateMetrics(current, prev int64, took time.Duration) (rate float64) {

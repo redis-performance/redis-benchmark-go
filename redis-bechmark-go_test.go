@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"math/rand"
+	"net"
 	"os"
 	"os/exec"
 	"reflect"
@@ -137,11 +138,21 @@ func TestGecko(t *testing.T) {
 	if err != nil {
 		panic(err)
 	}
+	defer client.Close()
+	hostname, port, err := net.SplitHostPort(host)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client.Do(context.Background(), client.B().Flushall().Build()).Error()
 
-			cmd := exec.Command("./redis-benchmark-go", tt.args...)
+			args := append([]string(nil), tt.args...)
+			if tt.wantExitCode == 0 {
+				args[1] = port
+			}
+			args = append([]string{"-h", hostname, "-a", password}, args...)
+			cmd := exec.Command("./redis-benchmark-go", args...)
 			cmd.Env = os.Environ()
 			cmd.Env = append(cmd.Env, "GOCOVERDIR=.coverdata")
 			var out bytes.Buffer

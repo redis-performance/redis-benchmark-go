@@ -12,9 +12,11 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	hdrhistogram "github.com/HdrHistogram/hdrhistogram-go"
+	"github.com/filipecosta90/redis-benchmark-go/internal/tlsbench"
 	radix "github.com/mediocregopher/radix/v4"
 	"github.com/redis/rueidis"
 	"golang.org/x/time/rate"
@@ -36,7 +38,7 @@ func benchmarkRoutine(radixClient Client, ruedisClient rueidis.Client, useRuedis
 		pipelineCommands := make([][]string, 0, pipelineSize)
 		pipelineKeys := make([]string, 0, pipelineSize)
 
-		for i := 0; uint64(i) < number_samples || loop; i++ {
+		for i := 0; (uint64(i) < number_samples || loop) && benchmarkContext.Err() == nil; i++ {
 			cmdPos := sample(commandsCDF, rng)
 			kplace := keyplace[cmdPos]
 			dplace := dataplace[cmdPos]
@@ -51,7 +53,9 @@ func benchmarkRoutine(radixClient Client, ruedisClient rueidis.Client, useRuedis
 			if len(pipelineCommands) == pipelineSize || (uint64(i+1) >= number_samples && !loop) {
 				if useLimiter {
 					r := rateLimiter.ReserveN(time.Now(), len(pipelineCommands))
-					time.Sleep(r.Delay())
+					if !benchmarkDelay(r.Delay()) {
+						return
+					}
 				}
 				sendCmdLogicRadixPipeline(radixClient, pipelineCommands, pipelineKeys, enableMultiExec, datapointsChan, continueOnError, debug_level, waitReplicas, waitReplicasMs)
 
@@ -65,13 +69,15 @@ func benchmarkRoutine(radixClient Client, ruedisClient rueidis.Client, useRuedis
 		if len(pipelineCommands) > 0 {
 			if useLimiter {
 				r := rateLimiter.ReserveN(time.Now(), len(pipelineCommands))
-				time.Sleep(r.Delay())
+				if !benchmarkDelay(r.Delay()) {
+					return
+				}
 			}
 			sendCmdLogicRadixPipeline(radixClient, pipelineCommands, pipelineKeys, enableMultiExec, datapointsChan, continueOnError, debug_level, waitReplicas, waitReplicasMs)
 		}
 	} else {
 		// Original single command mode
-		for i := 0; uint64(i) < number_samples || loop; i++ {
+		for i := 0; (uint64(i) < number_samples || loop) && benchmarkContext.Err() == nil; i++ {
 			cmdPos := sample(commandsCDF, rng)
 			kplace := keyplace[cmdPos]
 			dplace := dataplace[cmdPos]
@@ -80,7 +86,9 @@ func benchmarkRoutine(radixClient Client, ruedisClient rueidis.Client, useRuedis
 			newCmdS, key := keyBuildLogic(kplace, dplace, datasize, keyspacelen, cmds, charset, rng, dataCache)
 			if useLimiter {
 				r := rateLimiter.ReserveN(time.Now(), int(1))
-				time.Sleep(r.Delay())
+				if !benchmarkDelay(r.Delay()) {
+					return
+				}
 			}
 			if useRuedis {
 				sendCmdLogicRuedis(ruedisClient, newCmdS, enableMultiExec, datapointsChan, continueOnError, debug_level, useCSC, isReadOnly, cacheOptions, waitReplicas, waitReplicasMs)
@@ -92,7 +100,7 @@ func benchmarkRoutine(radixClient Client, ruedisClient rueidis.Client, useRuedis
 }
 
 func sendCmdLogicRuedis(ruedisClient rueidis.Client, newCmdS []string, enableMultiExec bool, datapointsChan chan datapoint, continueOnError bool, debug_level int, useCSC, isReadOnly bool, cacheOptions *rueidis.CacheOptions, waitReplicas, waitReplicasMs int) {
-	ctx := context.Background()
+	ctx := benchmarkContext
 	var startT time.Time
 	var endT time.Time
 	var redisResult rueidis.RedisResult
@@ -137,25 +145,35 @@ func sendCmdLogicRuedis(ruedisClient rueidis.Client, newCmdS []string, enableMul
 		redisResult = ruedisClient.Do(ctx, arbitrary.Build())
 		endT = time.Now()
 	}
-	err = redisResult.NonRedisError()
+	err = redisResult.Error()
+	if rueidis.IsRedisNil(err) {
+		err = nil
+	}
 	cacheHit = redisResult.IsCacheHit()
 
 	if err != nil {
+		if benchmarkContext.Err() != nil {
+			return
+		}
+		recordCommandError(err)
 		if continueOnError {
 			if debug_level > 0 {
 				log.Println(fmt.Sprintf("Received an error with the following command(s): %v, error: %v", newCmdS, err))
 			}
 		} else {
-			log.Fatalf("Received an error with the following command(s): %v, error: %v", newCmdS, err)
+			fatalf("Received an error with the following command(s): %v, error: %v", newCmdS, err)
 		}
 	}
 	duration := endT.Sub(startT)
-	datapointsChan <- datapoint{!(err != nil), duration.Microseconds(), cacheHit}
+	select {
+	case datapointsChan <- datapoint{err == nil, duration.Microseconds(), cacheHit}:
+	case <-benchmarkContext.Done():
+	}
 }
 
 func sendCmdLogicRadix(conn Client, newCmdS []string, enableMultiExec bool, key string, datapointsChan chan datapoint, continueOnError bool, debug_level int, waitReplicas, waitReplicasMs int) {
 	cmd := radix.Cmd(nil, newCmdS[0], newCmdS[1:]...)
-	ctx := context.Background()
+	ctx := benchmarkContext
 	cacheHit := false
 	var err error
 	startT := time.Now()
@@ -163,8 +181,8 @@ func sendCmdLogicRadix(conn Client, newCmdS []string, enableMultiExec bool, key 
 		err = conn.Do(ctx, radix.WithConn(key, func(ctx context.Context, c radix.Conn) error {
 
 			// Begin the transaction with a MULTI command
-			if err := conn.Do(ctx, radix.Cmd(nil, "MULTI")); err != nil {
-				log.Fatalf("Received an error while preparing for MULTI: %v, error: %v", cmd, err)
+			if err := c.Do(ctx, radix.Cmd(nil, "MULTI")); err != nil {
+				return err
 			}
 
 			// If any of the calls after the MULTI call error it's important that
@@ -177,52 +195,61 @@ func sendCmdLogicRadix(conn Client, newCmdS []string, enableMultiExec bool, key 
 					// The return from DISCARD doesn't matter. If it's an error then
 					// it's a network error and the Conn will be closed by the
 					// client.
-					conn.Do(ctx, radix.Cmd(nil, "DISCARD"))
-					log.Fatalf("Received an error while in multi: %v, error: %v", cmd, err)
+					c.Do(ctx, radix.Cmd(nil, "DISCARD"))
 				}
 			}()
 
 			// queue up the transaction's commands
-			err = conn.Do(ctx, cmd)
+			err = c.Do(ctx, cmd)
+			if err != nil {
+				return err
+			}
 
 			// execute the transaction, capturing the result in a Tuple. We only
 			// care about the first element (the result from GET), so we discard the
 			// second by setting nil.
-			return conn.Do(ctx, radix.Cmd(nil, "EXEC"))
+			return c.Do(ctx, radix.Cmd(nil, "EXEC"))
 		}))
 	} else if waitReplicas > 0 {
-		// Create a new pipeline for the WAIT command
-		p := radix.NewPipeline()
-		// Pass both cmd and waitCmd to the original pipeline
-		p.Append(cmd)
-		p.Append(radix.Cmd(nil, "WAIT", fmt.Sprintf("%d", waitReplicas), fmt.Sprintf("%d", waitReplicasMs)))
-		err = conn.Do(ctx, p)
+		// WAIT is connection-scoped and Radix forbids blocking commands in pipelines.
+		err = conn.Do(ctx, radix.WithConn(key, func(ctx context.Context, c radix.Conn) error {
+			if err := c.Do(ctx, cmd); err != nil {
+				return err
+			}
+			return c.Do(ctx, radix.Cmd(nil, "WAIT", fmt.Sprint(waitReplicas), fmt.Sprint(waitReplicasMs)))
+		}))
 	} else {
 		err = conn.Do(ctx, cmd)
 	}
 	endT := time.Now()
 	if err != nil {
+		if benchmarkContext.Err() != nil {
+			return
+		}
+		recordCommandError(err)
 		if continueOnError {
 			if debug_level > 0 {
 				log.Println(fmt.Sprintf("Received an error with the following command(s): %v, error: %v", cmd, err))
 			}
 		} else {
-			log.Fatalf("Received an error with the following command(s): %v, error: %v", cmd, err)
+			fatalf("Received an error with the following command(s): %v, error: %v", cmd, err)
 		}
 	}
 	duration := endT.Sub(startT)
-	datapointsChan <- datapoint{!(err != nil), duration.Microseconds(), cacheHit}
+	select {
+	case datapointsChan <- datapoint{err == nil, duration.Microseconds(), cacheHit}:
+	case <-benchmarkContext.Done():
+	}
 }
 
 func sendCmdLogicRadixPipeline(conn Client, cmdsList [][]string, keys []string, enableMultiExec bool, datapointsChan chan datapoint, continueOnError bool, debug_level int, waitReplicas, waitReplicasMs int) {
-	ctx := context.Background()
+	ctx := benchmarkContext
 	cacheHit := false
 	var err error
 	startT := time.Now()
 
-	if enableMultiExec {
-		// For MULTI/EXEC, we need to handle each command individually
-		// This is not ideal for pipelining, but maintains compatibility
+	if enableMultiExec || waitReplicas > 0 {
+		// Transactions and WAIT need a reserved connection for each operation.
 		for i, newCmdS := range cmdsList {
 			key := keys[i]
 			sendCmdLogicRadix(conn, newCmdS, enableMultiExec, key, datapointsChan, continueOnError, debug_level, waitReplicas, waitReplicasMs)
@@ -239,24 +266,21 @@ func sendCmdLogicRadixPipeline(conn Client, cmdsList [][]string, keys []string, 
 		p.Append(cmd)
 	}
 
-	// Add WAIT commands if needed
-	if waitReplicas > 0 {
-		for range cmdsList {
-			p.Append(radix.Cmd(nil, "WAIT", fmt.Sprintf("%d", waitReplicas), fmt.Sprintf("%d", waitReplicasMs)))
-		}
-	}
-
 	// Execute pipeline
 	err = conn.Do(ctx, p)
 	endT := time.Now()
 
 	if err != nil {
+		if benchmarkContext.Err() != nil {
+			return
+		}
+		recordCommandError(err)
 		if continueOnError {
 			if debug_level > 0 {
 				log.Println(fmt.Sprintf("Received an error with the following pipeline commands: %v, error: %v", cmdsList, err))
 			}
 		} else {
-			log.Fatalf("Received an error with the following pipeline commands: %v, error: %v", cmdsList, err)
+			fatalf("Received an error with the following pipeline commands: %v, error: %v", cmdsList, err)
 		}
 	}
 
@@ -265,7 +289,10 @@ func sendCmdLogicRadixPipeline(conn Client, cmdsList [][]string, keys []string, 
 	//avgDurationPerCmd := duration.Microseconds() / int64(len(cmdsList))
 
 	for range cmdsList {
-		datapointsChan <- datapoint{!(err != nil), duration.Microseconds(), cacheHit}
+		select {
+		case datapointsChan <- datapoint{err == nil, duration.Microseconds(), cacheHit}:
+		case <-benchmarkContext.Done():
+		}
 	}
 }
 
@@ -280,38 +307,10 @@ func onInvalidations(messages []rueidis.RedisMessage) {
 
 }
 
-// parseCipherSuites parses a comma-separated list of cipher suite names and returns their IDs
-func parseCipherSuites(cipherList string) []uint16 {
-	if cipherList == "" {
-		return nil
-	}
-
-	// Map of cipher suite names to their IDs (TLS 1.3)
-	cipherSuiteMap := map[string]uint16{
-		"TLS_AES_128_GCM_SHA256":       tls.TLS_AES_128_GCM_SHA256,
-		"TLS_AES_256_GCM_SHA384":       tls.TLS_AES_256_GCM_SHA384,
-		"TLS_CHACHA20_POLY1305_SHA256": tls.TLS_CHACHA20_POLY1305_SHA256,
-	}
-
-	names := strings.Split(cipherList, ",")
-	var suites []uint16
-
-	for _, name := range names {
-		name = strings.TrimSpace(name)
-		if id, ok := cipherSuiteMap[name]; ok {
-			suites = append(suites, id)
-		} else {
-			log.Printf("Warning: Unknown cipher suite: %s", name)
-		}
-	}
-
-	return suites
-}
-
 // parseCiphers parses a comma-separated list of cipher names and returns their IDs
-func parseCiphers(cipherList string) []uint16 {
+func parseCiphers(cipherList string) ([]uint16, error) {
 	if cipherList == "" {
-		return nil
+		return nil, nil
 	}
 
 	// Map of cipher names to their IDs (TLS 1.2 and below)
@@ -348,14 +347,16 @@ func parseCiphers(cipherList string) []uint16 {
 		if id, ok := cipherMap[name]; ok {
 			ciphers = append(ciphers, id)
 		} else {
-			log.Printf("Warning: Unknown cipher: %s", name)
+			return nil, fmt.Errorf("unknown TLS 1.2 cipher: %s", name)
 		}
 	}
 
-	return ciphers
+	return ciphers, nil
 }
 
 func main() {
+	benchmarkContext, stopBenchmark = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopBenchmark()
 	host := flag.String("h", "127.0.0.1", "Server hostname.")
 	port := flag.Int("p", 12000, "Server port.")
 	rps := flag.Int64("rps", 0, "Max rps. If 0 no limit is applied and the DB is stressed up to maximum.")
@@ -366,7 +367,13 @@ func main() {
 	// --insecure so that this is compatible with the redis-benchmark and redis-cli options
 	tlsSkipCertCheck := flag.Bool("insecure", false, "Allow insecure TLS connection by skipping cert validation.")
 	tlsCiphers := flag.String("tls-ciphers", "", "Sets the list of preferred ciphers (TLSv1.2 and below)")
-	tlsCiphersuites := flag.String("tls-ciphersuites", "", "Sets the list of preferred ciphersuites (TLSv1.3)")
+	tlsCiphersuites := flag.String("tls-ciphersuites", "", "Expected negotiated TLS 1.3 suite (one name); fails on mismatch, does not select the suite")
+	tlsGroups := flag.String("tls-groups", "", "Require one TLS 1.3 key exchange group: X25519 or X25519MLKEM768")
+	tlsVersion := flag.String("tls-version", "", "Require an exact TLS version: TLSv1.2 or TLSv1.3")
+	tlsPercentiles := flag.String("tls-percentiles", "50,95,99", "TLS handshake percentiles; tails with insufficient samples are unavailable")
+	tlsCA := flag.String("cacert", "", "CA certificate PEM file for verified TLS (default: system roots)")
+	tlsCert := flag.String("cert", "", "Client certificate PEM file for mutual TLS")
+	tlsKey := flag.String("key", "", "Client private key PEM file for mutual TLS")
 	jsonOutFile := flag.String("json-out-file", "", "Results file. If empty will not save.")
 	seed := flag.Int64("random-seed", 12345, "random seed to be used.")
 	clients := flag.Uint64("c", 50, "number of clients.")
@@ -400,6 +407,7 @@ func main() {
 	flag.Var(&benchmarkCommandsRatios, "cmd-ratio", "The query ratio vs other queries used in the same benchmark. Each command that you specify is run with its ratio. For example: -cmd=\"SET __key__ __value__\" -cmd-ratio=0.8 -cmd=\"GET __key__\"  -cmd-ratio=0.2")
 
 	flag.Parse()
+	*useRuedis = *useRuedis || *cscEnabled
 	totalQueries := len(benchmarkCommands)
 	if totalQueries == 0 {
 		totalQueries = 1
@@ -424,9 +432,10 @@ func main() {
 	cdf := []float32{1.0}
 	if len(args) > 0 {
 		if len(args) < 2 {
-			log.Fatalf("You need to specify a command after the flag command arguments. The commands requires a minimum size of 2 ( command name and key )")
+			fatalf("You need to specify a command after the flag command arguments. The commands requires a minimum size of 2 ( command name and key )")
 		}
 		cmds[0] = args
+		cmdRates[0] = 1
 
 	} else {
 		if *verbose {
@@ -474,33 +483,36 @@ func main() {
 		opts.Protocol = "3"
 		alwaysRESP2 = false
 	}
-	if *enableTls {
-		conf := &tls.Config{
-			InsecureSkipVerify: *tlsSkipCertCheck,
-		}
-
-		// Configure TLS 1.2 and below ciphers
-		if *tlsCiphers != "" {
-			conf.CipherSuites = parseCiphers(*tlsCiphers)
-			if *verbose {
-				fmt.Printf("Using TLS ciphers: %s\n", *tlsCiphers)
+	var transport *benchmarkTLS
+	if !*enableTls {
+		flag.Visit(func(f *flag.Flag) {
+			if strings.HasPrefix(f.Name, "tls-") || f.Name == "cacert" || f.Name == "cert" || f.Name == "key" || f.Name == "insecure" {
+				fatalf("--%s requires --tls", f.Name)
 			}
+		})
+	} else {
+		var err error
+		transport, err = newBenchmarkTLS(*tlsCA, *tlsCert, *tlsKey, *tlsSkipCertCheck, *tlsCiphers,
+			tlsbench.Options{Groups: *tlsGroups, Version: *tlsVersion, ExpectedSuite: *tlsCiphersuites, Percentiles: *tlsPercentiles})
+		if err != nil {
+			fatalf("TLS configuration: %v", err)
 		}
-
-		// Configure TLS 1.3 cipher suites
-		if *tlsCiphersuites != "" {
-			conf.CipherSuites = parseCipherSuites(*tlsCiphersuites)
-			if *verbose {
-				fmt.Printf("Using TLS cipher suites: %s\n", *tlsCiphersuites)
-			}
-		}
-
-		opts.NetDialer = &tls.Dialer{
-			NetDialer: nil,
-			Config:    conf,
-		}
+		runReport = &benchmarkReport{recorder: transport.recorder, output: *jsonOutFile,
+			workload: map[string]interface{}{
+				"host": *host, "port": *port, "clients": *clients, "requests": *numberRequests,
+				"keyspace": *keyspacelen, "data_bytes": *datasize, "rps": *rps, "rps_burst": *rpsburst,
+				"pipeline": *pipelineSize, "multi": *multi, "wait_replicas": *waitReplicas,
+				"wait_timeout_ms": *waitReplicasMs, "cluster": *clusterMode, "rueidis": *useRuedis || *cscEnabled,
+				"csc": *cscEnabled, "csc_ttl": cscDuration.String(), "csc_bytes": *cscSizeBytes,
+				"csc_multi": *cscUseMultiExec, "resp": *resp, "random_seed": *seed,
+				"commands": cmds, "command_ratios": cmdRates, "loop": *loop,
+				"between_clients": betweenClientsDelay.String(), "keepalive": clientKeepAlive.String(),
+				"insecure": *tlsSkipCertCheck, "tls12_ciphers": *tlsCiphers,
+			}}
+		opts.NetDialer = transport
 	}
 
+	var resolver *net.Resolver
 	ips := make([]net.IP, 0)
 	if *nameserver != "" {
 		fmt.Printf("Using %s to resolve hostname %s\n", *nameserver, *host)
@@ -513,17 +525,21 @@ func main() {
 				return d.DialContext(ctx, network, *nameserver)
 			},
 		}
+		resolver = r
 		ips, _ = r.LookupIP(context.Background(), "ip", *host)
 	} else {
 		ips, _ = net.LookupIP(*host)
 	}
 	if len(ips) < 1 {
-		log.Fatalf("Failed to resolve %s to any IP", *host)
+		fatalf("Failed to resolve %s to any IP", *host)
 	}
 
+	if transport != nil {
+		transport.dialer.Resolver = resolver
+	}
 	fmt.Printf("IPs %v\n", ips)
 
-	stopChan := make(chan struct{})
+	var closeClients []func()
 	// a WaitGroup for the goroutines to tell us they've stopped
 	wg := sync.WaitGroup{}
 	if !*loop {
@@ -545,7 +561,11 @@ func main() {
 
 	for clientId := 1; uint64(clientId) <= *clients; clientId++ {
 		wg.Add(1)
-		connectionStr := fmt.Sprintf("%s:%d", ips[mainRng.Int63n(int64(len(ips)))], *port)
+		connectionStr := net.JoinHostPort(ips[mainRng.Int63n(int64(len(ips)))].String(), fmt.Sprint(*port))
+		if transport != nil {
+			// Keep the hostname for certificate verification and dialer address fallback.
+			connectionStr = net.JoinHostPort(*host, fmt.Sprint(*port))
+		}
 		if *verbose {
 			fmt.Printf("Using connection string %s for client %d\n", connectionStr, clientId)
 		}
@@ -574,59 +594,58 @@ func main() {
 			}
 			clientOptions.Dialer.KeepAlive = *clientKeepAlive
 
-			// Configure TLS for rueidis client
-			if *enableTls {
-				tlsConfig := &tls.Config{
-					InsecureSkipVerify: *tlsSkipCertCheck,
-				}
-
-				// Configure TLS 1.2 and below ciphers
-				if *tlsCiphers != "" {
-					tlsConfig.CipherSuites = parseCiphers(*tlsCiphers)
-				}
-
-				// Configure TLS 1.3 cipher suites
-				if *tlsCiphersuites != "" {
-					tlsConfig.CipherSuites = parseCipherSuites(*tlsCiphersuites)
-				}
-
-				clientOptions.TLSConfig = tlsConfig
+			if transport != nil {
+				clientOptions.Dialer.Resolver = resolver
+				transport.configureRueidis(&clientOptions)
 			}
 
 			ruedisClient, err = rueidis.NewClient(clientOptions)
+			if err == nil {
+				closeClients = append(closeClients, ruedisClient.Close)
+			}
 			cacheOptions := rueidis.CacheOptions{UseMultiExec: *cscUseMultiExec, UseServerPTTL: *cscUseMultiExec, ClientTTL: *cscDuration}
 
 			if err != nil {
-				panic(err)
+				recordSetupError(err)
+				fatalf("Error creating rueidis client: %v", err)
+			}
+			if runReport != nil {
+				runReport.observeServer(connectionStr, func() (string, error) {
+					return ruedisClient.Do(benchmarkContext, ruedisClient.B().Info().Section("server").Build()).ToString()
+				})
 			}
 			go benchmarkRoutine(radixStandalone, ruedisClient, *useRuedis, *cscEnabled, *multi, datapointsChan, *continueonerror, cmds, cdf, *keyspacelen, *datasize, samplesPerClient, *loop, int(*debug), &wg, cmdKeyplaceHolderPos, cmdDataplaceHolderPos, cmdReadOnly, useRateLimiter, rateLimiter, *waitReplicas, *waitReplicasMs, *pipelineSize, &cacheOptions)
 		} else {
 			// legacy radix code with shared connection pools for better pipeline performance
 			if *clusterMode {
 				cluster = getOSSClusterConn(connectionStr, opts, 1)
+				client := cluster
+				closeClients = append(closeClients, func() { client.Close() })
+				observeRadixServer(connectionStr, cluster)
 				go benchmarkRoutine(cluster, ruedisClient, *useRuedis, *cscEnabled, *multi, datapointsChan, *continueonerror, cmds, cdf, *keyspacelen, *datasize, samplesPerClient, *loop, int(*debug), &wg, cmdKeyplaceHolderPos, cmdDataplaceHolderPos, cmdReadOnly, useRateLimiter, rateLimiter, *waitReplicas, *waitReplicasMs, *pipelineSize, nil)
 			} else {
 				// Use shared connection pool for better pipeline performance
 				if sharedRadixPools[connectionStr] == nil {
 					// Calculate optimal pool size based on pipeline size and clients
 					poolSize := int(*clients)
-					sharedRadixPools[connectionStr] = getStandaloneConn(connectionStr, opts, uint64(poolSize))
+					pool := getStandaloneConn(connectionStr, opts, uint64(poolSize))
+					sharedRadixPools[connectionStr] = pool
+					closeClients = append(closeClients, func() { pool.Close() })
 				}
 				radixStandalone = sharedRadixPools[connectionStr]
+				observeRadixServer(connectionStr, radixStandalone)
 				go benchmarkRoutine(radixStandalone, ruedisClient, *useRuedis, *cscEnabled, *multi, datapointsChan, *continueonerror, cmds, cdf, *keyspacelen, *datasize, samplesPerClient, *loop, int(*debug), &wg, cmdKeyplaceHolderPos, cmdDataplaceHolderPos, cmdReadOnly, useRateLimiter, rateLimiter, *waitReplicas, *waitReplicasMs, *pipelineSize, nil)
 			}
 		}
 
 		// delay the creation for each additional client
-		time.Sleep(*betweenClientsDelay)
+		if !benchmarkDelay(*betweenClientsDelay) {
+			break
+		}
 	}
 
-	// listen for C-c
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt)
-
 	tick := time.NewTicker(time.Duration(client_update_tick) * time.Second)
-	closed, startT, endT, duration, _, _, _, messageRateTs, cacheRateTs, cacheInvalidationsTs, percentilesTs := updateCLI(tick, c, *numberRequests, *loop, datapointsChan, int(*clients))
+	_, startT, endT, duration, _, _, _, messageRateTs, cacheRateTs, cacheInvalidationsTs, percentilesTs := updateCLI(tick, *numberRequests, *loop, datapointsChan, int(*clients))
 	messageRate := float64(totalCommands) / float64(duration.Seconds())
 	CSCHitRate := float64(totalCached) / float64(duration.Seconds())
 	CSCInvalidationRate := float64(totalCachedInvalidations) / float64(duration.Seconds())
@@ -646,7 +665,13 @@ func main() {
 	fmt.Printf("    %9s %9s %9s %9s\n", "avg", "p50", "p95", "p99")
 	fmt.Printf("    %9.3f %9.3f %9.3f %9.3f\n", avgMs, p50IngestionMs, p95IngestionMs, p99IngestionMs)
 
-	testResult := NewTestResult("", uint(*clients), 0)
+	stopBenchmark()
+	wg.Wait()
+	for _, closeClient := range closeClients {
+		closeClient()
+	}
+	tick.Stop()
+	testResult := NewTestResult("", uint(*clients), uint64(*rps)).SetUsedRandomSeed(*seed)
 	testResult.FillDurationInfo(startT, endT, duration)
 	testResult.OverallClientLatencies = percentilesTs
 	testResult.OverallCommandRate = messageRateTs
@@ -654,21 +679,15 @@ func main() {
 	testResult.OverallCSCInvalidationRate = cacheInvalidationsTs
 	_, overallLatencies := generateLatenciesMap(latencies, duration)
 	testResult.Totals = overallLatencies
-	saveJsonResult(testResult, *jsonOutFile)
-
-	if closed {
-		return
+	if runReport != nil {
+		runReport.finish(testResult, "")
+	} else {
+		saveJsonResult(testResult, *jsonOutFile)
 	}
 
-	// tell the goroutine to stop
-	close(stopChan)
-	// and wait for them both to reply back
-	wg.Wait()
-
-	os.Exit(0)
 }
 
-func updateCLI(tick *time.Ticker, c chan os.Signal, message_limit uint64, loop bool, datapointsChan chan datapoint, totalClients int) (bool, time.Time, time.Time, time.Duration, uint64, uint64, uint64, []float64, []float64, []float64, []map[string]float64) {
+func updateCLI(tick *time.Ticker, message_limit uint64, loop bool, datapointsChan chan datapoint, totalClients int) (bool, time.Time, time.Time, time.Duration, uint64, uint64, uint64, []float64, []float64, []float64, []map[string]float64) {
 	var currentErr uint64 = 0
 	var currentCount uint64 = 0
 	var currentCachedCount uint64 = 0
@@ -746,7 +765,10 @@ func updateCLI(tick *time.Ticker, c chan os.Signal, message_limit uint64, loop b
 				break
 			}
 
-		case <-c:
+		case <-benchmarkContext.Done():
+			totalCommands += currentCount
+			totalCached += currentCachedCount
+			totalErrors += currentErr
 			fmt.Println("\nreceived Ctrl-c - shutting down")
 			end := time.Now()
 			return true, start, end, time.Since(start), totalCommands, totalCached, totalErrors, messageRateTs, cacheRateTs, cacheInvalidationsTs, percentilesTs
