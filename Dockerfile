@@ -1,4 +1,4 @@
-FROM golang:latest AS builder
+FROM golang:1.25 AS builder
 COPY . /
 WORKDIR /
 RUN make

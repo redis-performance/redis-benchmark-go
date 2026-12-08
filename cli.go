@@ -1,7 +1,6 @@
 package main
 
 import (
-	"log"
 	"math"
 	"math/rand"
 	"strconv"
@@ -43,18 +42,18 @@ func prepareCommandsDistribution(queries arrayStringParameters, cmds [][]string,
 		if i < len(benchmarkCommandsRatios) {
 			cmdRates[i], err = strconv.ParseFloat(benchmarkCommandsRatios[i], 64)
 			if err != nil {
-				log.Fatalf("Error while converting query-rate param %s: %v", benchmarkCommandsRatios[i], err)
+				fatalf("Error while converting query-rate param %s: %v", benchmarkCommandsRatios[i], err)
 			}
 		}
 		totalRateSum += cmdRates[i]
 	}
 	// probability density function
 	if math.Abs(1.0-totalRateSum) > 0.01 {
-		log.Fatalf("Total ratio should be 1.0 ( currently is %f )", totalRateSum)
+		fatalf("Total ratio should be 1.0 ( currently is %f )", totalRateSum)
 	}
 	// probability density function
 	if len(benchmarkCommandsRatios) > 0 && (len(benchmarkCommandsRatios) != (len(benchmarkCommands))) {
-		log.Fatalf("When specifiying -cmd-ratio parameter, you need to have the same number of -cmd and -cmd-ratio parameters. Number of time -cmd ( %d ) != Number of times -cmd-ratio ( %d )", len(benchmarkCommands), len(benchmarkCommandsRatios))
+		fatalf("When specifiying -cmd-ratio parameter, you need to have the same number of -cmd and -cmd-ratio parameters. Number of time -cmd ( %d ) != Number of times -cmd-ratio ( %d )", len(benchmarkCommands), len(benchmarkCommandsRatios))
 	}
 	pdf := make([]float32, len(queries))
 	cdf = make([]float32, len(queries))

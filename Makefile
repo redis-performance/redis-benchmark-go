@@ -35,7 +35,7 @@ build-coverage:
 
 build:
 	$(GOBUILD) \
-	-ldflags="-X 'main.GitSHA1=$(GIT_SHA)'-X 'main.GitDirty=$(GIT_DIRTY)'"  $(GCFLAGS)  .
+	-ldflags="-X 'main.GitSHA1=$(GIT_SHA)' -X 'main.GitDirty=$(GIT_DIRTY)'"  $(GCFLAGS)  .
 
 build-race:
 	$(GOBUILDRACE) \
@@ -60,7 +60,7 @@ get:
 test: get build-coverage
 	@rm -fr .coverdata
 	@mkdir -p .coverdata
-	@go test -cover -args -test.gocoverdir=".coverdata" .
+	@GOCOVERDIR=$(CURDIR)/.coverdata $(GOTEST) -cover ./... -args -test.gocoverdir="$(CURDIR)/.coverdata"
 	@go tool covdata percent -i=.coverdata
 	@go tool covdata textfmt -i=.coverdata -o coverage.txt
 

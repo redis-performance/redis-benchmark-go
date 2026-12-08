@@ -1,6 +1,6 @@
 module github.com/filipecosta90/redis-benchmark-go
 
-go 1.21
+go 1.25.0
 
 require (
 	github.com/HdrHistogram/hdrhistogram-go v1.1.0
